@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
 
+from lp_planner import solve_3day_lp
+
 st.set_page_config(
     page_title="UK Dietary & Household Grocery Planner",
     page_icon="🛒",
@@ -157,6 +159,39 @@ DEFAULT_1DAY_BASKET = {
     "Walnuts": 60,
 }
 
+MEAL_WEIGHTS = {
+    "Rolled oats": {"Breakfast": 1.0, "Lunch": 0.0, "Dinner": 0.0},
+    "Walnuts": {"Breakfast": 0.6, "Lunch": 0.4, "Dinner": 0.0},
+    "Red lentils (dried)": {"Breakfast": 0.0, "Lunch": 0.6, "Dinner": 0.4},
+    "Tofu (firm)": {"Breakfast": 0.0, "Lunch": 0.6, "Dinner": 0.4},
+    "Spinach (raw)": {"Breakfast": 0.2, "Lunch": 0.4, "Dinner": 0.4},
+    "Cheddar cheese": {"Breakfast": 0.1, "Lunch": 0.5, "Dinner": 0.4},
+    "Wholewheat pasta (uncooked)": {"Breakfast": 0.0, "Lunch": 0.2, "Dinner": 0.8},
+    "Salmon fillet (raw)": {"Breakfast": 0.0, "Lunch": 0.2, "Dinner": 0.8},
+    "Broccoli (raw)": {"Breakfast": 0.0, "Lunch": 0.3, "Dinner": 0.7},
+}
+
+
+def build_meal_schedule(basket_df: pd.DataFrame, days: int = 3) -> pd.DataFrame:
+    rows = []
+    for _, r in basket_df.iterrows():
+        food = r["Food"]
+        total_g = float(r["3-Day Qty (g)"])
+        weights = MEAL_WEIGHTS.get(food, {"Breakfast": 0.2, "Lunch": 0.4, "Dinner": 0.4})
+        w_sum = sum(weights.values()) or 1.0
+        for day in range(1, days + 1):
+            for meal, w in weights.items():
+                grams = (total_g / days) * (w / w_sum)
+                if grams >= 1.0:
+                    rows.append({
+                        "Day": f"Day {day}",
+                        "Meal": meal,
+                        "Food": food,
+                        "Household Qty (g)": round(grams, 0),
+                    })
+    return pd.DataFrame(rows)
+
+
 # -----------------------------------------------------------------------------
 # 3. Session State Initialization
 # -----------------------------------------------------------------------------
@@ -176,14 +211,17 @@ if "basket_grams" not in st.session_state:
 
 
 # -----------------------------------------------------------------------------
-# 4. Sidebar: Household Builder
+# 4. Sidebar: Household Builder & Horizon
 # -----------------------------------------------------------------------------
 
-st.title("🛒 UK Household Nutrition & 1-Day Grocery Planner")
+st.title("🛒 UK Household Nutrition & Grocery Planner")
 st.caption(
     "Combines Public Health England *Government Dietary Recommendations* (COMA/SACN) "
-    "with the *Groceries (per 100g)* dataset to plan one day's shopping and track individual coverage."
+    "with the *Groceries (per 100g)* dataset and linear programming (HiGHS) to plan meals and track slack."
 )
+
+st.sidebar.header("Planning Horizon")
+planning_days = st.sidebar.slider("Days to plan", min_value=1, max_value=14, value=3)
 
 st.sidebar.header("Household Makeup")
 if st.sidebar.button("Reset to Example (28F, 27M, 12M, 4F)", use_container_width=True):
@@ -235,8 +273,8 @@ for member in st.session_state.household:
 
 targets_df = pd.DataFrame(person_rows).set_index("Member")
 hh_targets = targets_df[TRACKED_NUTRIENTS].sum()
+hh_period_targets = hh_targets * planning_days
 
-# Compute 1-day basket totals
 basket_totals = {n: 0.0 for n in TRACKED_NUTRIENTS}
 for food, grams in st.session_state.basket_grams.items():
     if grams <= 0:
@@ -252,31 +290,81 @@ for food, grams in st.session_state.basket_grams.items():
 
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("Household Size", f"{len(targets_df)} people")
-m2.metric("Energy Target", f"{hh_targets['Energy (kcal)']:,.0f} kcal", f"Basket: {basket_totals['Energy (kcal)']:,.0f}")
-m3.metric("Protein Target", f"{hh_targets['Protein (g)']:.1f} g", f"Basket: {basket_totals['Protein (g)']:.1f} g")
-m4.metric("Fibre Target", f"{hh_targets['Fibre (g)']:.0f} g", f"Basket: {basket_totals['Fibre (g)']:.1f} g")
-m5.metric("Iron Target", f"{hh_targets['Iron (mg)']:.1f} mg", f"Basket: {basket_totals['Iron (mg)']:.1f} mg")
+m2.metric(f"{planning_days}d Energy Target", f"{hh_period_targets['Energy (kcal)']:,.0f} kcal", f"Basket: {basket_totals['Energy (kcal)']:,.0f}")
+m3.metric(f"{planning_days}d Protein Target", f"{hh_period_targets['Protein (g)']:.1f} g", f"Basket: {basket_totals['Protein (g)']:.1f} g")
+m4.metric(f"{planning_days}d Fibre Target", f"{hh_period_targets['Fibre (g)']:.0f} g", f"Basket: {basket_totals['Fibre (g)']:.1f} g")
+m5.metric(f"{planning_days}d Iron Target", f"{hh_period_targets['Iron (mg)']:.1f} mg", f"Basket: {basket_totals['Iron (mg)']:.1f} mg")
 
 st.divider()
 
-tab_shop, tab_individuals, tab_household, tab_notes = st.tabs(
-    ["🛒 1-Day Shopping Plan", "👤 Individual Coverage", "🏠 Household Totals", "📝 Supplements & Notes"]
-)
+tab_lp, tab_shop, tab_individuals, tab_household, tab_notes = st.tabs([
+    "📐 LP 3-Day Plan (B/L/D)",
+    "🛒 Manual Basket",
+    "👤 Individual Coverage",
+    "🏠 Household Totals",
+    "📝 Supplements & Notes",
+])
 
 # -----------------------------------------------------------------------------
-# Tab 1: 1-Day Shopping Plan
+# Tab 1: LP 3-Day Plan (Breakfast, Lunch & Dinner)
+# -----------------------------------------------------------------------------
+
+with tab_lp:
+    ok, lp_basket, slack_df = solve_3day_lp(groceries_df, hh_targets.to_dict(), days=planning_days)
+    if not ok:
+        st.error("LP solver did not converge; try adjusting food bounds or household members.")
+    else:
+        col_l, col_r = st.columns([3, 2])
+        with col_l:
+            st.markdown(f"#### Optimal {planning_days}-Day Household Basket")
+            st.dataframe(lp_basket, use_container_width=True, hide_index=True)
+            st.download_button(
+                f"Download {planning_days}-Day LP Basket (CSV)",
+                data=lp_basket.to_csv(index=False).encode("utf-8"),
+                file_name=f"lp_household_basket_{planning_days}d.csv",
+                mime="text/csv",
+            )
+        with col_r:
+            st.markdown("#### Slack, Surplus & Headroom Diagnostics")
+            st.dataframe(slack_df, use_container_width=True, hide_index=True)
+
+        st.markdown(f"#### {planning_days}-Day Breakfast, Lunch & Dinner Schedule")
+        schedule_df = build_meal_schedule(lp_basket, days=planning_days)
+        if not schedule_df.empty:
+            st.dataframe(schedule_df, use_container_width=True, hide_index=True)
+
+            alloc_mode = st.radio(
+                "Per-member portion allocation for each meal slot",
+                options=["Energy-weighted share", "Equal per-person share"],
+                horizontal=True,
+                key="lp_alloc_mode",
+            )
+            total_kcal_target = max(float(hh_targets["Energy (kcal)"]), 1.0)
+            n_people = len(targets_df)
+
+            member_schedule = schedule_df.copy()
+            for member_name, req_row in targets_df.iterrows():
+                share = (float(req_row["Energy (kcal)"]) / total_kcal_target) if alloc_mode.startswith("Energy") else (1.0 / n_people)
+                member_schedule[member_name] = (member_schedule["Household Qty (g)"] * share).round(0)
+
+            st.markdown("#### Estimated Per-Member Meal Portions (g)")
+            st.dataframe(member_schedule, use_container_width=True, hide_index=True)
+
+
+# -----------------------------------------------------------------------------
+# Tab 2: Manual Basket
 # -----------------------------------------------------------------------------
 
 with tab_shop:
     col_btn1, col_btn2, col_info = st.columns([2, 2, 5])
-    if col_btn1.button("Load Suggested 1-Day Basket", use_container_width=True):
+    if col_btn1.button("Load Suggested Basket", use_container_width=True):
         for food in groceries_df.index:
             st.session_state.basket_grams[food] = DEFAULT_1DAY_BASKET.get(food, 0)
         st.rerun()
     if col_btn2.button("Clear Basket", use_container_width=True):
         st.session_state.basket_grams = {food: 0 for food in groceries_df.index}
         st.rerun()
-    col_info.caption("Adjust grams below to tailor your 1-day shop. Pack sizes help estimate how much to buy.")
+    col_info.caption("Adjust grams manually to compare a custom basket against your period targets.")
 
     editor_df = pd.DataFrame({
         "Category": groceries_df["Category"],
@@ -294,52 +382,19 @@ with tab_shop:
         use_container_width=True,
         disabled=["Category", "Pack Size", "Typical Portion (g)", "Energy (kcal)", "Protein (g)", "Fibre (g)", "Iron (mg)"],
         column_config={
-            "Planned Qty (g)": st.column_config.NumberColumn(min_value=0, max_value=10000, step=25),
+            "Planned Qty (g)": st.column_config.NumberColumn(min_value=0, max_value=25000, step=25),
         },
     )
-
     st.session_state.basket_grams = {food: int(val) for food, val in edited["Planned Qty (g)"].items()}
-
-    # Recompute totals after edit
-    basket_totals = {n: 0.0 for n in TRACKED_NUTRIENTS}
-    shopping_rows = []
-    for food, grams in st.session_state.basket_grams.items():
-        if grams > 0:
-            row = groceries_df.loc[food]
-            factor = grams / 100.0
-            for n in TRACKED_NUTRIENTS:
-                basket_totals[n] += float(row[n]) * factor
-            shopping_rows.append({
-                "Category": row["Category"],
-                "Food": food,
-                "1-Day Qty (g)": grams,
-                "Pack Size Reference": row["Pack Size"],
-                "kcal": round(float(row["Energy (kcal)"]) * factor, 0),
-                "Protein (g)": round(float(row["Protein (g)"]) * factor, 1),
-                "Fibre (g)": round(float(row["Fibre (g)"]) * factor, 1),
-            })
-
-    st.subheader("Shopping List (Items > 0g)")
-    if shopping_rows:
-        shop_df = pd.DataFrame(shopping_rows).sort_values(["Category", "Food"])
-        st.dataframe(shop_df, use_container_width=True, hide_index=True)
-        st.download_button(
-            "Download 1-Day Shopping List (CSV)",
-            data=shop_df.to_csv(index=False).encode("utf-8"),
-            file_name="one_day_household_shopping_list.csv",
-            mime="text/csv",
-        )
-    else:
-        st.info("No items selected yet. Enter quantities above or click **Load Suggested 1-Day Basket**.")
 
 
 # -----------------------------------------------------------------------------
-# Tab 2: Individual Coverage
+# Tab 3: Individual Coverage
 # -----------------------------------------------------------------------------
 
 with tab_individuals:
     allocation_mode = st.radio(
-        "How is the 1-day basket allocated across household members?",
+        "How is the manual basket allocated across household members?",
         options=[
             "Energy-weighted share (proportional to each member's kcal target)",
             "Equal per-person share (1 / N)",
@@ -350,7 +405,6 @@ with tab_individuals:
     total_kcal_target = max(float(hh_targets["Energy (kcal)"]), 1.0)
     n_people = len(targets_df)
 
-    # Calculate each person's share and % coverage
     key_nutrients = [
         "Energy (kcal)", "Protein (g)", "Carbohydrate (g)", "Fibre (g)",
         "Vitamin A (µg)", "Vitamin C (mg)", "Vitamin D (µg)", "Folate (µg)",
@@ -359,68 +413,45 @@ with tab_individuals:
 
     coverage_matrix = {}
     for member_name, req_row in targets_df.iterrows():
-        if allocation_mode.startswith("Energy-weighted"):
-            share = float(req_row["Energy (kcal)"]) / total_kcal_target
-        else:
-            share = 1.0 / n_people
-
+        share = (float(req_row["Energy (kcal)"]) / total_kcal_target) if allocation_mode.startswith("Energy-weighted") else (1.0 / n_people)
         member_cov = {}
         for n in key_nutrients:
-            target_val = float(req_row[n])
+            target_val = float(req_row[n]) * planning_days
             allocated_val = basket_totals[n] * share
             member_cov[n] = (allocated_val / target_val * 100.0) if target_val > 0 else 0.0
         coverage_matrix[member_name] = member_cov
 
     cov_df = pd.DataFrame(coverage_matrix).T
-    st.markdown("#### % of Each Individual's Daily Requirement Met by 1-Day Basket")
+    st.markdown(f"#### % of Each Individual's {planning_days}-Day Requirement Met by Manual Basket")
     st.dataframe(cov_df.style.format("{:.0f}%"), use_container_width=True)
-
-    selected_member = st.selectbox("Inspect individual breakdown", options=list(targets_df.index))
-    req_row = targets_df.loc[selected_member]
-    share = (float(req_row["Energy (kcal)"]) / total_kcal_target) if allocation_mode.startswith("Energy-weighted") else (1.0 / n_people)
-
-    detail_rows = []
-    for n in TRACKED_NUTRIENTS:
-        target_val = float(req_row[n])
-        alloc_val = basket_totals[n] * share
-        pct = (alloc_val / target_val * 100.0) if target_val > 0 else 0.0
-        rule = "Max (<)" if n in UPPER_LIMIT_NUTRIENTS else "Target (≥)"
-        detail_rows.append({
-            "Nutrient": n,
-            "Rule": rule,
-            "Daily Target": round(target_val, 1),
-            "Allocated from Basket": round(alloc_val, 1),
-            "% of Target": round(pct, 0),
-        })
-    st.dataframe(pd.DataFrame(detail_rows), use_container_width=True, hide_index=True)
 
 
 # -----------------------------------------------------------------------------
-# Tab 3: Household Totals
+# Tab 4: Household Totals
 # -----------------------------------------------------------------------------
 
 with tab_household:
     st.markdown("#### Individual Daily Targets")
     st.dataframe(targets_df, use_container_width=True)
 
-    st.markdown("#### Household Total vs. 1-Day Basket")
+    st.markdown(f"#### Household {planning_days}-Day Total vs. Manual Basket")
     hh_comp = []
     for n in TRACKED_NUTRIENTS:
-        t_val = float(hh_targets[n])
+        t_val = float(hh_period_targets[n])
         b_val = float(basket_totals[n])
         pct = (b_val / t_val * 100.0) if t_val > 0 else 0.0
         hh_comp.append({
             "Nutrient": n,
             "Type": "Upper limit" if n in UPPER_LIMIT_NUTRIENTS else "Minimum target",
-            "Household Target": round(t_val, 1),
-            "1-Day Basket Total": round(b_val, 1),
+            f"{planning_days}-Day Target": round(t_val, 1),
+            "Manual Basket Total": round(b_val, 1),
             "% Coverage": round(pct, 1),
         })
     st.dataframe(pd.DataFrame(hh_comp), use_container_width=True, hide_index=True)
 
 
 # -----------------------------------------------------------------------------
-# Tab 4: Supplements & Notes
+# Tab 5: Supplements & Notes
 # -----------------------------------------------------------------------------
 
 with tab_notes:
@@ -438,6 +469,6 @@ with tab_notes:
         st.markdown(f"**{name}** (Age {age}, {sex[:-1]}): " + " | ".join(notes))
 
     st.caption(
-        "Note: Energy-weighted allocation is a planning heuristic—real households also share meals unevenly. "
+        "Note: Recommendations apply to the general population. "
         "Consult a GP or registered dietitian for medical dietary advice."
     )
